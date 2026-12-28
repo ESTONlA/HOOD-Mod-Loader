@@ -66,9 +66,9 @@ const FILE_CACHE_RELATIVE_PATH := "hood_modloader/scan_cache_v1.json"
 const FILE_CACHE_MAGIC := "HML_GUARD_CACHE_V1"
 const FILE_CACHE_MAX_DISK_BYTES := 32 * 1024 * 1024
 
-# Loader-owned local state, not a mod file. The checksum detects corruption, not
-# tampering by arbitrary code already running as this OS user (not a sandbox).
-# Store raw per-file findings, never approval, verdict or declared permissions.
+# Our cache, not something a mod gets to ship. The checksum catches corruption,
+# not code already running as this OS user. This isn't a sandbox.
+# Cache raw file findings only; never cache approvals, verdicts or declared permissions.
 static var _file_cache: Dictionary = {}
 static var _file_cache_cost := 0
 static var _file_cache_stamp := ""
@@ -165,9 +165,9 @@ static func _reset_file_cache(stamp: String) -> void:
 	_file_cache_dirty = true
 
 
-# Bind on first use to the implementation files and engine version. If these
-# change on disk during this launch, the loaded script may still be the old
-# implementation. Stop using/writing the cache until a fresh process starts.
+# Check the engine and implementation on first use. If the files change mid-launch,
+# we might still be running the old script. Why trust that cache?
+# Stop reading/writing it until the next process starts.
 static func _file_cache_signature() -> String:
 	if _file_cache_disabled:
 		return ""
@@ -212,8 +212,8 @@ static func _cache_path_under(path: String, root: String) -> bool:
 	return path == root or path.begins_with(root + "/")
 
 
-# Refuse an existing symbolic link/reparse path rather than trusting its
-# apparent location. Missing child directories can be created by the loader.
+# Don't follow existing symlinks or reparse points, even if the path looks right.
+# We can create missing child directories ourselves.
 static func _cache_path_has_link(path: String) -> bool:
 	var current := path
 	while not current.is_empty():
@@ -227,9 +227,8 @@ static func _cache_path_has_link(path: String) -> bool:
 	return false
 
 
-# Classic mods can deploy inside the game directory and user://. Use the OS
-# cache root instead, with no package-supplied path components or overlap.
-# If no separate local cache directory can be established, use memory only.
+# Classic mods can put files in the game dir and user://. Use the OS cache instead.
+# No mod-supplied path bits or overlap. If that isn't safe, just use memory.
 static func _resolve_file_cache_path() -> String:
 	var base := _absolute_cache_path(OS.get_cache_dir())
 	var game := _absolute_cache_path(OS.get_executable_path().get_base_dir())
@@ -261,8 +260,7 @@ static func _cache_digest(value: String) -> bool:
 	return value.length() == 64 and _regex("^[0-9a-f]{64}$").search(value) != null
 
 
-# Validate the stored identity before considering the findings. Paths are only
-# compared as exact strings; they are never opened from the cache itself.
+# Check the file identity first. Cached paths are just strings to compare, never files to open.
 static func _cache_relative_path(stamp: String, key: String) -> String:
 	var prefix := stamp + ":"
 	if not key.begins_with(prefix) or key.length() <= prefix.length() + 65:
@@ -287,8 +285,7 @@ static func _decode_cached_findings(rel: String, value: Variant) -> Variant:
 	return rows
 
 
-# Check the complete, bounded cache before committing any entry to memory.
-# A missing, damaged, incompatible or invalid file is just a cold scan.
+# Validate the whole bounded cache before using any entries. Missing, broken or wrong version? Cold scan.
 static func _load_file_cache(stamp: String) -> void:
 	if _file_cache_disk_path.is_empty():
 		return
@@ -337,8 +334,7 @@ static func _load_file_cache(stamp: String) -> void:
 	_file_cache_dirty = false
 
 
-# Write only complete snapshots, atomically replacing the previous cache.
-# Never persist a verdict, approved permission or a trust record.
+# Write a complete snapshot, then atomically replace the old cache. No verdicts, approvals or trust records.
 static func _save_file_cache(stamp: String) -> void:
 	if stamp.is_empty() or _file_cache_signature() != stamp:
 		return
@@ -376,7 +372,7 @@ static func _save_file_cache(stamp: String) -> void:
 	_file_cache_dirty = false
 
 
-# Account conservatively for stored keys, dictionaries, and UTF-32 strings.
+# Count the dictionary/key/UTF-32 overhead too, not just the raw data.
 static func _file_cache_entry_cost(key: String, rows: Array) -> int:
 	var cost := 256 + key.length() * 4
 	for f: Dictionary in rows:
@@ -403,18 +399,18 @@ static func _valid_file_cache_entry(rel: String, key: String, entry: Variant) ->
 
 
 static func _scan_file_cached(rel: String, bytes: PackedByteArray, findings: Array, cache_stamp: String) -> void:
-	# Cheap/ignored file types still take the original scan path (including magic checks).
+	# Even cheap/ignored file types still need the old scan path and magic checks.
 	var ext := rel.get_extension().to_lower()
 	if cache_stamp.is_empty() or rel.length() > 4096 or ext in NATIVE_EXT or ext in SKIP_EXT or ext == "pck" \
 			or (bytes.size() > MAX_SCAN_BYTES and not ext in BINARY_RES_EXT):
 		_scan_file(rel, bytes, findings)
 		return
-	# Full path is significant (e.g. configuration name and lang directory), not just extension.
+	# Full path matters here (lang/config files), not just the extension.
 	var key := cache_stamp + ":" + _sha(bytes) + ":" + rel
 	if _file_cache.has(key):
 		var entry: Variant = _file_cache[key]
 		if _valid_file_cache_entry(rel, key, entry):
-			# Dictionary iteration order is insertion order. Move a hit to the newest end.
+			# Dicts keep insertion order, so put the cache hit back at the newest end.
 			_file_cache.erase(key)
 			_file_cache[key] = entry
 			findings.append_array((entry["findings"] as Array).duplicate(true))
@@ -496,9 +492,9 @@ static func _scan_file(rel: String, bytes: PackedByteArray, findings: Array) -> 
 	_scan_code(rel, text, findings)
 
 
-# Binary resources are inspected as serialized data, never loaded as objects.
-# Retain the original raw-byte checks for incomplete/reviewed parses within
-# the original scan budget; every incomplete parse is additionally held for review.
+# Read resource bytes, don't load objects just to decide whether they're safe.
+# Incomplete/reviewed parses still get the old raw checks within the original scan budget.
+# Incomplete ones also get a review finding.
 static func _scan_binary_resource(rel: String, bytes: PackedByteArray, findings: Array) -> void:
 	var parsed: Dictionary = preload("res://hood_modloader/security/resource_scan.gd").inspect(bytes)
 	var decoded: Variant = parsed.get("text")

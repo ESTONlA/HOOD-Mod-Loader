@@ -1,7 +1,7 @@
 extends RefCounted
 
-# Read the documented Godot 4 binary resource format v6. No resource is loaded or instantiated.
-# Unsupported or incomplete data must be held for review by the caller.
+# Read Godot 4 binary resource format v6 without loading or instantiating anything.
+# Can't parse it completely? The caller needs to hold it for review.
 const MAX_BYTES := 64 * 1024 * 1024
 const MAX_STRING := 1024 * 1024
 const MAX_TEXT := 8 * 1024 * 1024
@@ -11,7 +11,7 @@ const MAX_BLOCKS := 16384
 const MAX_REVIEWS := 128
 const MAX_SIGNATURE_CANDIDATES := 65536
 const KNOWN_CLASSES := ["PackedScene", "ArrayMesh", "ConcavePolygonShape3D", "ConvexPolygonShape3D", "BoxShape3D", "CylinderShape3D", "SphereShape3D", "CapsuleShape3D", "StandardMaterial3D", "ORMMaterial3D", "Resource", "ShaderMaterial", "Image", "ImageTexture", "CompressedTexture2D", "Gradient", "GradientTexture2D", "Curve"]
-# Verified static 3D surface layouts. Other layouts are read in full but their raw buffers need review.
+# Only these static 3D layouts are verified; other buffers still need review.
 const MESH_LAYOUTS := {0x820001017: [12, 4], 0x800001017: [20, 8]}
 const PASSIVE_NODE_TYPES := ["Node", "Node2D", "Node3D", "MeshInstance3D", "StaticBody3D", "CollisionShape3D", "Sprite2D", "StaticBody2D", "CollisionShape2D", "Marker2D", "Marker3D"]
 const COMMON_EXTERNAL_TYPES := ["Material", "Mesh", "Texture", "Texture2D", "Shape3D", "Shape2D", "Shader", "Script", "GDScript", "CSharpScript", "AudioStream", "Font", "Animation", "AnimationLibrary"]
@@ -42,8 +42,8 @@ static func _unpack(bytes: PackedByteArray) -> Dictionary:
 	var total := bytes.decode_u32(12)
 	if mode != FileAccess.COMPRESSION_ZSTD or block_size < 1024 or block_size > 1048576 or total < 20 or total > MAX_BYTES:
 		return _bad("unsupported compression or decompression budget")
-	# FileAccessCompressed includes a final sentinel block even at exact multiples. Treat the
-	# zero-output form as unsupported rather than declaring it clean without validating it.
+	# Exact block multiples still get a final sentinel block. Bruh.
+	# Can't validate the zero-output case here, so call it unsupported instead of clean.
 	if total % block_size == 0:
 		return _bad("unsupported zero-output compression block")
 	@warning_ignore("integer_division")
@@ -156,7 +156,7 @@ class Reader extends RefCounted:
 		if s.length() > MAX_STRING or text_size + s.length() > MAX_TEXT:
 			fail("resource text scan budget exceeded")
 			return
-		# Keep both raw source lines and a quoted representation for path/hidden-name checks.
+		# Keep raw lines and quoted text; the guard checks paths and hidden names too.
 		var escaped := JSON.stringify(s)
 		text_size += s.length() + escaped.length() + 2
 		if text_size > MAX_TEXT:
@@ -459,8 +459,7 @@ class Reader extends RefCounted:
 			warn("mesh buffer length does not match verified layout")
 			return
 		if format == 0x800001017:
-			# Uncompressed 3D positions and primary UVs are float32. Normals and
-			# tangents occupy the remaining packed numeric portion of the vertex buffer.
+			# Uncompressed positions and primary UVs are float32; normals/tangents use the rest of the packed vertex data.
 			if not finite_values(vertex_data, vertices * 3, 4) or not finite_values(attr_data, vertices * 2, 4):
 				warn("mesh has non-finite numeric data")
 				return
@@ -470,7 +469,7 @@ class Reader extends RefCounted:
 			if index >= vertices:
 				warn("mesh has an out-of-range vertex index")
 				return
-		# Only the exact native fields of this verified surface layout are geometry.
+		# These exact validated fields are geometry. Other byte buffers aren't.
 		vertex_data.checked = true
 		attr_data.checked = true
 		index_data.checked = true
@@ -488,8 +487,8 @@ class Reader extends RefCounted:
 		if not names is Array or not variants is Array or not nodes is Span or nodes.kind != 32 or not conns is Span or conns.kind != 32 or not num_nodes is int or num_nodes < 0 or num_nodes > MAX_ITEMS or not num_conns is int or num_conns < 0 or num_conns > MAX_ITEMS:
 			fail("invalid scene bundle shape")
 			return
-		# This first version verifies ordinary, non-instanced scenes without signal connections.
-		# Other scenes retain their strings and require review instead of being called clean.
+		# Simple scenes only for now, no instances or signal connections.
+		# Anything else keeps its strings but needs review.
 		for scene_name in names:
 			if not scene_name is String or scene_name.is_empty():
 				fail("scene names contain an empty or unsupported value")
@@ -564,21 +563,20 @@ class Reader extends RefCounted:
 		return false
 	func check_payload(span: Span) -> void:
 		if span.length < 2: return
-		# Preserve recognizable payload signatures and sufficiently long printable text from the
-		# decoded data for the caller's existing rules. Short random geometry bytes are not source text.
+		# Keep recognizable payload markers and long printable text for the existing checks.
+		# Random geometry bytes aren't source code.
 		var raw := data.slice(span.position, span.position + span.length)
 		if (raw[0] == 0x4d and raw[1] == 0x5a) or has_bytes(raw, "GDSC".to_ascii_buffer()) or has_bytes(raw, "RSRC".to_ascii_buffer()) or has_bytes(raw, "RSCC".to_ascii_buffer()) or has_bytes(raw, PackedByteArray([0x50, 0x4b, 3, 4])) or has_bytes(raw, PackedByteArray([0x7f, 0x45, 0x4c, 0x46])):
 			warn("packed resource data contains an embedded payload indicator")
-		# Numeric geometry and scene-table spans have already been checked in their own
-		# structural context. Keep explicit embedded-payload warnings, not path regexes
-		# over incidental binary byte patterns.
+		# Already checked numeric geometry and scene tables. Keep embedded payload warnings,
+		# but wtf would we run path regexes over random float bytes for?
 		if span.checked:
 			for marker in ["OS.execute", "GDScript.new", "source_code", "load_resource_pack", "extends ", "func _"]:
 				if has_bytes(raw, String(marker).to_ascii_buffer()):
 					warn("typed resource data contains an embedded source indicator")
 					break
 			return
-		# Walk opaque byte runs directly; no NUL-terminated conversion can hide a later signature.
+		# Walk opaque byte runs directly. NUL must not cut off the rest of the check.
 		var start := -1
 		for i in raw.size():
 			var b := raw[i]
